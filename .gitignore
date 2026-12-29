@@ -1,0 +1,16 @@
+# 本地个人统计数据与运行日志（绝不上传）
+data/
+*.bak
+*.tmp
+error.log
+
+# 编译生成的二进制文件（通过 GitHub Releases 发布）
+*.exe
+*.pdb
+
+# 系统与编辑器缓存
+.DS_Store
+Thumbs.db
+desktop.ini
+.vs/
+.vscode/
