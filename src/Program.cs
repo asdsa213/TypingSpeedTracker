@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -18,10 +19,6 @@ namespace TypingSpeedTracker
         [STAThread]
         private static void Main(string[] args)
         {
-            EnableHighDpi();
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-
             bool startSilent = false;
             bool showOnStart = false;
             string dataDirOverride = null;
@@ -58,6 +55,21 @@ namespace TypingSpeedTracker
                 }
 
                 string dataDir = StatsStorage.ResolveDataDirectory(dataDirOverride);
+
+                // 开启 .NET 多核后台 JIT 缓存：记录首次启动热点，后续开机多线程并行预编译以大幅缩短冷启动耗时
+                try
+                {
+                    ProfileOptimization.SetProfileRoot(dataDir);
+                    ProfileOptimization.StartProfile("startup.profile");
+                }
+                catch
+                {
+                }
+
+                EnableHighDpi();
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+
                 string exePath = Application.ExecutablePath;
 
                 Application.ThreadException += delegate (object s, System.Threading.ThreadExceptionEventArgs e)

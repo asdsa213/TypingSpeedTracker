@@ -28,6 +28,7 @@ $argsList = @(
     "/out:$outExe",
     '/reference:System.dll',
     '/reference:System.Core.dll',
+    '/reference:Microsoft.CSharp.dll',
     '/reference:System.Drawing.dll',
     '/reference:System.Windows.Forms.dll'
 ) + $srcFiles

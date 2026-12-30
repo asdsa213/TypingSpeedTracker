@@ -2,8 +2,8 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -11,9 +11,9 @@ namespace TypingSpeedTracker
 {
     /// <summary>
     /// 后台托盘应用生命周期控制器：
-    /// - 静默驻留系统托盘，开机无窗口打扰；
-    /// - 定时结算空闲打字片段并原子落盘；
-    /// - 监听系统注销/关机与单实例唤起消息。
+    /// - 启动第 1 时间优先安装全局键盘钩子，不等待重型 UI 初始化；
+    /// - 使用轻量级 NativeWindow 接收单实例唤起与 TaskbarCreated 广播（防止开机极速启动早于任务栏而丢图标）；
+    /// - 托盘右键菜单与暂停图标按需懒加载，静默后自动修剪多余工作集内存。
     /// </summary>
     public sealed class TrayAppContext : ApplicationContext
     {
@@ -21,19 +21,29 @@ namespace TypingSpeedTracker
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool DestroyIcon(IntPtr hIcon);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+
         private readonly string _dataDir;
         private readonly string _dbPath;
         private readonly string _exePath;
         private readonly Stopwatch _clock;
         private readonly SpeedEngine _engine;
         private readonly KeyboardHook _hook;
+        private readonly int _uiThreadId;
+        private readonly SynchronizationContext _uiSyncContext;
 
         private readonly NotifyIcon _trayIcon;
-        private readonly ToolStripMenuItem _menuPause;
-        private readonly ToolStripMenuItem _menuAutoStart;
-        private readonly Timer _idleCheckTimer;
-        private readonly Timer _autoSaveTimer;
-        private readonly MessageReceiverForm _receiverForm;
+        private readonly ContextMenuStrip _trayMenu;
+        private readonly System.Windows.Forms.Timer _idleCheckTimer;
+        private readonly System.Windows.Forms.Timer _autoSaveTimer;
+        private readonly System.Windows.Forms.Timer _postStartupTimer;
+        private readonly MessageSinkWindow _messageSink;
+
+        private ToolStripMenuItem _menuPause;
+        private ToolStripMenuItem _menuAutoStart;
+        private bool _menuBuilt;
 
         private Icon _activeIcon;
         private Icon _pausedIcon;
@@ -45,66 +55,38 @@ namespace TypingSpeedTracker
             _dataDir = dataDir;
             _dbPath = StatsStorage.GetDatabasePath(dataDir);
             _exePath = exePath;
+            _uiThreadId = Thread.CurrentThread.ManagedThreadId;
 
+            // 1. 优先初始化测速引擎并第一时间安装键盘钩子，确保登录瞬间就开始无遗漏记录
             _clock = Stopwatch.StartNew();
             StatsDatabase db = StatsStorage.Load(_dbPath);
             _engine = new SpeedEngine(db);
-            _engine.StatsUpdated += OnEngineStatsUpdated;
-
             _hook = new KeyboardHook(_engine, _clock);
             _hook.Install();
 
+            // 2. 创建零开销 NativeWindow 消息宿，接收单实例唤起与 TaskbarCreated（任务栏就绪/重启）
+            _messageSink = new MessageSinkWindow(ShowDashboard, RestoreTrayIcon);
+
+            // 确保当前 UI 线程已建立 WindowsFormsSynchronizationContext
+            _uiSyncContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+
+            // 3. 启动期只绘制 1 个活跃图标；右键菜单项与暂停图标延迟到真正点击时才创建
             _activeIcon = CreateTrayIcon(false);
-            _pausedIcon = CreateTrayIcon(true);
 
-            ContextMenuStrip menu = new ContextMenuStrip();
-            ToolStripMenuItem openItem = new ToolStripMenuItem("查看打字速度统计");
-            openItem.Font = new Font(openItem.Font, FontStyle.Bold);
-            openItem.Click += delegate { ShowDashboard(); };
-
-            _menuPause = new ToolStripMenuItem("暂停后台记录");
-            _menuPause.Click += delegate { TogglePause(); };
-
-            _menuAutoStart = new ToolStripMenuItem("开机自动静默启动");
-            _menuAutoStart.CheckOnClick = false;
-            _menuAutoStart.Checked = AutoStartManager.IsEnabled();
-            _menuAutoStart.Click += delegate { SetAutoStart(!_menuAutoStart.Checked); };
-
-            ToolStripMenuItem openDataItem = new ToolStripMenuItem("打开本地数据目录");
-            openDataItem.Click += delegate
-            {
-                try { Process.Start("explorer.exe", _dataDir); }
-                catch { }
-            };
-
-            ToolStripMenuItem exitItem = new ToolStripMenuItem("退出程序");
-            exitItem.Click += delegate { ExitApplication(); };
-
-            menu.Items.Add(openItem);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(_menuPause);
-            menu.Items.Add(_menuAutoStart);
-            menu.Items.Add(openDataItem);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(exitItem);
+            _trayMenu = new ContextMenuStrip();
+            _trayMenu.Opening += OnTrayMenuOpening;
 
             _trayIcon = new NotifyIcon();
             _trayIcon.Icon = _activeIcon;
-            _trayIcon.ContextMenuStrip = menu;
+            _trayIcon.ContextMenuStrip = _trayMenu;
             _trayIcon.Visible = true;
             _trayIcon.DoubleClick += delegate { ShowDashboard(); };
             UpdateTrayTooltip();
 
-            // 隐藏顶层消息窗体，用于接收再次双击 exe 时的单实例唤起消息
-            _receiverForm = new MessageReceiverForm(ShowDashboard);
-            IntPtr ensureHandle = _receiverForm.Handle;
-            if (ensureHandle == IntPtr.Zero)
-            {
-                // 仅确保句柄已创建
-            }
+            _engine.StatsUpdated += OnEngineStatsUpdated;
 
-            // 每秒检查是否停止打字满 3 秒以自动结算片段
-            _idleCheckTimer = new Timer();
+            // 4. 定时器：每秒检查空闲片段结算，每 30 秒检查脏标志原子落盘
+            _idleCheckTimer = new System.Windows.Forms.Timer();
             _idleCheckTimer.Interval = 1000;
             _idleCheckTimer.Tick += delegate
             {
@@ -112,11 +94,30 @@ namespace TypingSpeedTracker
             };
             _idleCheckTimer.Start();
 
-            // 每 30 秒检查一次脏标志并原子保存磁盘
-            _autoSaveTimer = new Timer();
+            _autoSaveTimer = new System.Windows.Forms.Timer();
             _autoSaveTimer.Interval = 30000;
             _autoSaveTimer.Tick += delegate { SaveIfDirty(); };
             _autoSaveTimer.Start();
+
+            // 5. 启动 3 秒后做非关键收尾：自动升级旧版 Run 启动项为零延迟计划任务 + 修剪静默内存
+            _postStartupTimer = new System.Windows.Forms.Timer();
+            _postStartupTimer.Interval = 3000;
+            _postStartupTimer.Tick += delegate
+            {
+                _postStartupTimer.Stop();
+                _postStartupTimer.Dispose();
+
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    AutoStartManager.MigrateLegacyRunKeyIfNeeded(_exePath);
+                });
+
+                if (_dashboard == null || !_dashboard.Visible)
+                {
+                    TrimWorkingSet();
+                }
+            };
+            _postStartupTimer.Start();
 
             SystemEvents.SessionEnding += OnSessionEnding;
 
@@ -132,14 +133,87 @@ namespace TypingSpeedTracker
             }
         }
 
+        private void OnTrayMenuOpening(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            if (!_menuBuilt)
+            {
+                _menuBuilt = true;
+
+                ToolStripMenuItem openItem = new ToolStripMenuItem("查看打字速度统计");
+                openItem.Font = new Font(openItem.Font, FontStyle.Bold);
+                openItem.Click += delegate { ShowDashboard(); };
+
+                _menuPause = new ToolStripMenuItem("暂停后台记录");
+                _menuPause.Click += delegate { TogglePause(); };
+
+                _menuAutoStart = new ToolStripMenuItem("开机自动静默启动");
+                _menuAutoStart.CheckOnClick = false;
+                _menuAutoStart.Click += delegate { SetAutoStart(!_menuAutoStart.Checked); };
+
+                ToolStripMenuItem openDataItem = new ToolStripMenuItem("打开本地数据目录");
+                openDataItem.Click += delegate
+                {
+                    try { Process.Start("explorer.exe", _dataDir); }
+                    catch { }
+                };
+
+                ToolStripMenuItem exitItem = new ToolStripMenuItem("退出程序");
+                exitItem.Click += delegate { ExitApplication(); };
+
+                _trayMenu.Items.Add(openItem);
+                _trayMenu.Items.Add(new ToolStripSeparator());
+                _trayMenu.Items.Add(_menuPause);
+                _trayMenu.Items.Add(_menuAutoStart);
+                _trayMenu.Items.Add(openDataItem);
+                _trayMenu.Items.Add(new ToolStripSeparator());
+                _trayMenu.Items.Add(exitItem);
+            }
+
+            if (_menuPause != null)
+            {
+                _menuPause.Text = _engine.IsPaused ? "恢复后台记录" : "暂停后台记录";
+            }
+            if (_menuAutoStart != null)
+            {
+                _menuAutoStart.Checked = AutoStartManager.IsEnabled();
+            }
+        }
+
+        private void RestoreTrayIcon()
+        {
+            if (_exiting || _trayIcon == null) return;
+            try
+            {
+                _trayIcon.Visible = false;
+                _trayIcon.Visible = true;
+            }
+            catch
+            {
+            }
+        }
+
+        private static void TrimWorkingSet()
+        {
+            try
+            {
+                using (Process p = Process.GetCurrentProcess())
+                {
+                    SetProcessWorkingSetSize(p.Handle, (IntPtr)(-1), (IntPtr)(-1));
+                }
+            }
+            catch
+            {
+            }
+        }
+
         private void OnEngineStatsUpdated()
         {
             if (_exiting) return;
-            if (_receiverForm != null && !_receiverForm.IsDisposed && _receiverForm.InvokeRequired)
+            if (Thread.CurrentThread.ManagedThreadId != _uiThreadId && _uiSyncContext != null)
             {
                 try
                 {
-                    _receiverForm.BeginInvoke((Action)UpdateTrayTooltip);
+                    _uiSyncContext.Post(delegate { UpdateTrayTooltip(); }, null);
                 }
                 catch
                 {
@@ -153,7 +227,7 @@ namespace TypingSpeedTracker
 
         private void UpdateTrayTooltip()
         {
-            if (_trayIcon == null) return;
+            if (_trayIcon == null || _exiting) return;
             StatsDatabase db = _engine.SnapshotDatabase(false);
             string todayKey = DateTime.Now.ToString("yyyy-MM-dd");
             DayStat today;
@@ -176,7 +250,6 @@ namespace TypingSpeedTracker
                 text = "打字速度记录器 (后台静默记录中)";
             }
 
-            // WinForms NotifyIcon.Text 最长限制 63 字符
             if (text.Length > 63)
             {
                 text = text.Substring(0, 63);
@@ -201,6 +274,13 @@ namespace TypingSpeedTracker
                     SetAutoStart,
                     TogglePause);
                 _dashboard.Icon = _activeIcon;
+                _dashboard.VisibleChanged += delegate
+                {
+                    if (!_dashboard.Visible)
+                    {
+                        TrimWorkingSet();
+                    }
+                };
             }
 
             _dashboard.RefreshDashboard();
@@ -221,7 +301,14 @@ namespace TypingSpeedTracker
         {
             bool nextPaused = !_engine.IsPaused;
             _engine.IsPaused = nextPaused;
-            _menuPause.Text = nextPaused ? "恢复后台记录" : "暂停后台记录";
+            if (_menuPause != null)
+            {
+                _menuPause.Text = nextPaused ? "恢复后台记录" : "暂停后台记录";
+            }
+            if (nextPaused && _pausedIcon == null)
+            {
+                _pausedIcon = CreateTrayIcon(true);
+            }
             _trayIcon.Icon = nextPaused ? _pausedIcon : _activeIcon;
             UpdateTrayTooltip();
             SaveIfDirty();
@@ -231,7 +318,10 @@ namespace TypingSpeedTracker
         {
             bool ok = AutoStartManager.SetEnabled(enable, _exePath);
             bool actual = AutoStartManager.IsEnabled();
-            _menuAutoStart.Checked = actual;
+            if (_menuAutoStart != null)
+            {
+                _menuAutoStart.Checked = actual;
+            }
             if (_dashboard != null && !_dashboard.IsDisposed)
             {
                 _dashboard.SyncAutoStartCheckbox(actual);
@@ -239,7 +329,7 @@ namespace TypingSpeedTracker
             if (!ok)
             {
                 MessageBox.Show(
-                    "修改开机自启设置失败，请检查系统安全软件是否拦截了启动项。",
+                    "修改开机自启设置失败，请检查系统安全软件是否拦截了计划任务或启动项。",
                     "提示",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
@@ -303,10 +393,14 @@ namespace TypingSpeedTracker
                 _trayIcon.Dispose();
             }
 
-            if (_receiverForm != null && !_receiverForm.IsDisposed)
+            if (_trayMenu != null)
             {
-                _receiverForm.Close();
-                _receiverForm.Dispose();
+                _trayMenu.Dispose();
+            }
+
+            if (_messageSink != null)
+            {
+                _messageSink.DestroyHandle();
             }
 
             if (_activeIcon != null) _activeIcon.Dispose();
@@ -340,7 +434,6 @@ namespace TypingSpeedTracker
                 }
                 else
                 {
-                    // 白色字母 T + 底部迷你速度折线
                     using (Pen whitePen = new Pen(Color.White, 2.8f))
                     {
                         whitePen.StartCap = LineCap.Round;
@@ -348,7 +441,6 @@ namespace TypingSpeedTracker
                         g.DrawLine(whitePen, 9f, 10f, 23f, 10f);
                         g.DrawLine(whitePen, 16f, 10f, 16f, 21f);
                     }
-                    // 右下角翡翠绿在线指示点
                     using (SolidBrush dotBg = new SolidBrush(Color.White))
                     using (SolidBrush dot = new SolidBrush(Color.FromArgb(16, 185, 129)))
                     {
@@ -372,17 +464,25 @@ namespace TypingSpeedTracker
             }
         }
 
-        private sealed class MessageReceiverForm : Form
+        /// <summary>
+        /// 零开销原生隐藏顶层窗口（替代完整 Form），用于接收单实例唤起和 TaskbarCreated 广播。
+        /// </summary>
+        private sealed class MessageSinkWindow : NativeWindow
         {
+            private const int WS_EX_TOOLWINDOW = 0x00000080;
             private readonly Action _onShowRequested;
+            private readonly Action _onTaskbarCreated;
 
-            public MessageReceiverForm(Action onShowRequested)
+            public MessageSinkWindow(Action onShowRequested, Action onTaskbarCreated)
             {
                 _onShowRequested = onShowRequested;
-                ShowInTaskbar = false;
-                FormBorderStyle = FormBorderStyle.None;
-                Size = new Size(0, 0);
-                Opacity = 0;
+                _onTaskbarCreated = onTaskbarCreated;
+
+                CreateParams cp = new CreateParams();
+                cp.Caption = "TypingSpeedTracker_MsgSink";
+                cp.Style = 0;
+                cp.ExStyle = WS_EX_TOOLWINDOW;
+                CreateHandle(cp);
             }
 
             protected override void WndProc(ref Message m)
@@ -392,6 +492,14 @@ namespace TypingSpeedTracker
                     if (_onShowRequested != null)
                     {
                         _onShowRequested();
+                    }
+                    return;
+                }
+                if (m.Msg == SingleInstanceGuard.TaskbarCreatedMessage)
+                {
+                    if (_onTaskbarCreated != null)
+                    {
+                        _onTaskbarCreated();
                     }
                     return;
                 }
